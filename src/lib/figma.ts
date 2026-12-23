@@ -1,5 +1,10 @@
 import { MAX_SCREENS } from "./limits";
-import type { ImportedScreen } from "./schema";
+import type {
+  FigmaPreview,
+  ImportedScreen,
+  PreviewFrame,
+  PrototypeLink,
+} from "./schema";
 
 const FIGMA_HOSTS = new Set(["figma.com", "www.figma.com"]);
 
@@ -8,6 +13,7 @@ type FigmaNode = {
   name: string;
   type: string;
   children?: FigmaNode[];
+  transitionNodeID?: string | null;
   interactions?: Array<{
     trigger?: { type?: string };
     actions?: Array<{
@@ -18,7 +24,11 @@ type FigmaNode = {
   }>;
 };
 
-export function parseFigmaUrl(raw: string): { fileKey: string; nodeId?: string } {
+export function parseFigmaUrl(raw: string): {
+  fileKey: string;
+  nodeId?: string;
+  kind: string;
+} {
   let url: URL;
   try {
     url = new URL(raw);
@@ -31,9 +41,9 @@ export function parseFigmaUrl(raw: string): { fileKey: string; nodeId?: string }
   }
 
   const parts = url.pathname.split("/").filter(Boolean);
-  const kind = parts[0];
+  const kind = parts[0] ?? "";
   const fileKey = parts[1];
-  if (!fileKey || !["file", "design", "proto", "board"].includes(kind ?? "")) {
+  if (!fileKey || !["file", "design", "proto", "board"].includes(kind)) {
     throw new Error("Impossible de lire la clé du fichier Figma.");
   }
 
@@ -41,6 +51,7 @@ export function parseFigmaUrl(raw: string): { fileKey: string; nodeId?: string }
   return {
     fileKey,
     nodeId: nodeParam ? nodeParam.replace("-", ":") : undefined,
+    kind,
   };
 }
 
@@ -61,98 +72,279 @@ async function figmaGet<T>(path: string, token: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-function collectFrames(node: FigmaNode, frames: FigmaNode[] = []): FigmaNode[] {
-  if (node.type === "FRAME" || node.type === "COMPONENT") {
-    frames.push(node);
-    return frames;
+function isScreenNode(node: FigmaNode): boolean {
+  return node.type === "FRAME" || node.type === "COMPONENT";
+}
+
+function collectPageFrames(
+  document: FigmaNode,
+): Array<FigmaNode & { page: string }> {
+  const frames: Array<FigmaNode & { page: string }> = [];
+
+  for (const page of document.children ?? []) {
+    if (page.type !== "CANVAS") continue;
+    walkTopLevel(page, page.name, frames);
   }
-  for (const child of node.children ?? []) {
-    collectFrames(child, frames);
-  }
+
   return frames;
 }
 
-function collectTransitions(node: FigmaNode, lines: string[] = []): string[] {
-  for (const interaction of node.interactions ?? []) {
-    for (const action of interaction.actions ?? []) {
-      if (action.destinationId) {
-        lines.push(
-          `${node.name} (${node.id}) → ${action.destinationId} via ${interaction.trigger?.type ?? "interaction"}`,
-        );
-      }
+function walkTopLevel(
+  node: FigmaNode,
+  page: string,
+  frames: Array<FigmaNode & { page: string }>,
+) {
+  for (const child of node.children ?? []) {
+    if (child.type === "SECTION") {
+      walkTopLevel(child, page, frames);
+      continue;
+    }
+    if (isScreenNode(child)) {
+      frames.push({ ...child, page });
     }
   }
-  for (const child of node.children ?? []) {
-    collectTransitions(child, lines);
-  }
-  return lines;
 }
 
-export async function importFigmaFile(rawUrl: string): Promise<{
-  screens: ImportedScreen[];
-  definedTransitions: string[];
-  notes: string[];
-}> {
-  const { fileKey, nodeId } = parseFigmaUrl(rawUrl);
+function indexNodes(node: FigmaNode, map = new Map<string, FigmaNode>()) {
+  map.set(node.id, node);
+  for (const child of node.children ?? []) {
+    indexNodes(child, map);
+  }
+  return map;
+}
+
+function nearestScreenId(
+  nodeId: string,
+  nodeMap: Map<string, FigmaNode>,
+  screenIds: Set<string>,
+  parents: Map<string, string>,
+): string | null {
+  let current: string | undefined = nodeId;
+  while (current) {
+    if (screenIds.has(current)) return current;
+    current = parents.get(current);
+  }
+  return nodeMap.has(nodeId) ? null : null;
+}
+
+function parentMap(node: FigmaNode, parents = new Map<string, string>()) {
+  for (const child of node.children ?? []) {
+    parents.set(child.id, node.id);
+    parentMap(child, parents);
+  }
+  return parents;
+}
+
+function actionLabel(node: FigmaNode, trigger?: string): string {
+  if (node.name && node.type !== "FRAME") return node.name;
+  if (trigger === "ON_CLICK") return `Clic sur ${node.name}`;
+  return trigger ?? "Interaction";
+}
+
+export function collectPrototypeLinks(
+  document: FigmaNode,
+  selectedIds: string[],
+): PrototypeLink[] {
+  const nodeMap = indexNodes(document);
+  const parents = parentMap(document);
+  const selected = new Set(selectedIds);
+  const links: PrototypeLink[] = [];
+
+  const visit = (node: FigmaNode) => {
+    const fromId = nearestScreenId(node.id, nodeMap, selected, parents);
+    if (fromId) {
+      const fromName = nodeMap.get(fromId)?.name ?? fromId;
+
+      if (node.transitionNodeID) {
+        const toId = nearestScreenId(
+          node.transitionNodeID,
+          nodeMap,
+          selected,
+          parents,
+        );
+        links.push({
+          fromId,
+          toId,
+          fromName,
+          toName: toId ? (nodeMap.get(toId)?.name ?? toId) : null,
+          action: actionLabel(node),
+          trigger: "NAVIGATE",
+        });
+      }
+
+      for (const interaction of node.interactions ?? []) {
+        for (const action of interaction.actions ?? []) {
+          const destination = action.destinationId ?? null;
+          const toId = destination
+            ? nearestScreenId(destination, nodeMap, selected, parents)
+            : null;
+          links.push({
+            fromId,
+            toId,
+            fromName,
+            toName: toId ? (nodeMap.get(toId)?.name ?? toId) : null,
+            action: actionLabel(node, interaction.trigger?.type),
+            trigger: interaction.trigger?.type ?? action.navigation ?? "interaction",
+          });
+        }
+      }
+    }
+
+    for (const child of node.children ?? []) {
+      visit(child);
+    }
+  };
+
+  visit(document);
+
+  const unique = new Map<string, PrototypeLink>();
+  for (const link of links) {
+    unique.set(`${link.fromId}|${link.toId}|${link.action}|${link.trigger}`, link);
+  }
+  return [...unique.values()];
+}
+
+async function downloadImage(url: string): Promise<string | null> {
+  if (!url.startsWith("https://")) return null;
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) return null;
+  const buffer = Buffer.from(await response.arrayBuffer());
+  return `data:image/png;base64,${buffer.toString("base64")}`;
+}
+
+async function exportFrames(
+  fileKey: string,
+  token: string,
+  frameIds: string[],
+): Promise<Record<string, string>> {
+  if (frameIds.length === 0) return {};
+  const images = await figmaGet<{ images: Record<string, string | null> }>(
+    `/v1/images/${fileKey}?ids=${encodeURIComponent(frameIds.join(","))}&format=png&scale=1`,
+    token,
+  );
+
+  const downloaded: Record<string, string> = {};
+  for (const id of frameIds) {
+    const imageUrl = images.images[id];
+    if (!imageUrl) continue;
+    const dataUrl = await downloadImage(imageUrl);
+    if (dataUrl) downloaded[id] = dataUrl;
+  }
+  return downloaded;
+}
+
+function requireToken(): string {
   const token = process.env.FIGMA_ACCESS_TOKEN;
   if (!token) {
     throw new Error(
-      "FIGMA_ACCESS_TOKEN n'est pas configuré. L'import d'images reste disponible.",
+      "FIGMA_ACCESS_TOKEN n'est pas configuré. Utilisez le prototype d'exemple, ou ajoutez le token côté serveur.",
     );
   }
+  return token;
+}
+
+export async function previewFigmaFile(rawUrl: string): Promise<FigmaPreview> {
+  const { fileKey, nodeId, kind } = parseFigmaUrl(rawUrl);
+  const token = requireToken();
   const file = await figmaGet<{ name: string; document: FigmaNode }>(
-    `/v1/files/${fileKey}?depth=4`,
+    `/v1/files/${fileKey}`,
     token,
   );
 
-  const frames = collectFrames(file.document).slice(0, MAX_SCREENS);
+  let frames = collectPageFrames(file.document);
+  if (nodeId) {
+    const focused = frames.filter((frame) => frame.id === nodeId);
+    if (focused.length > 0) frames = focused;
+  }
+  frames = frames.slice(0, 24);
+
   if (frames.length === 0) {
-    throw new Error("Aucun frame exportable n'a été trouvé dans ce fichier.");
+    throw new Error("Aucun frame de premier niveau n'a été trouvé dans ce fichier.");
   }
 
-  const ids = (nodeId ? frames.filter((frame) => frame.id === nodeId) : frames)
-    .map((frame) => frame.id)
-    .slice(0, MAX_SCREENS);
-
-  const exportIds = ids.length > 0 ? ids : frames.map((frame) => frame.id);
-  const images = await figmaGet<{ images: Record<string, string | null> }>(
-    `/v1/images/${fileKey}?ids=${encodeURIComponent(exportIds.join(","))}&format=png&scale=1`,
+  const thumbnails = await exportFrames(
+    fileKey,
     token,
+    frames.map((frame) => frame.id),
   );
 
-  const screens: ImportedScreen[] = [];
-  for (const frame of frames) {
-    const imageUrl = images.images[frame.id];
-    if (!imageUrl) continue;
-    if (!imageUrl.startsWith("https://")) continue;
-    const imageResponse = await fetch(imageUrl, { cache: "no-store" });
-    if (!imageResponse.ok) continue;
-    const buffer = Buffer.from(await imageResponse.arrayBuffer());
-    screens.push({
+  const previewFrames: PreviewFrame[] = frames
+    .filter((frame) => thumbnails[frame.id])
+    .map((frame) => ({
       id: frame.id,
       name: frame.name,
-      mediaType: "image/png",
-      dataUrl: `data:image/png;base64,${buffer.toString("base64")}`,
-    });
-  }
+      page: frame.page,
+      thumbnailDataUrl: thumbnails[frame.id],
+    }));
 
-  if (screens.length === 0) {
+  if (previewFrames.length === 0) {
     throw new Error("Figma n'a pas pu exporter les frames en images.");
   }
 
-  const definedTransitions = collectTransitions(file.document);
+  const transitions = collectPrototypeLinks(
+    file.document,
+    previewFrames.map((frame) => frame.id),
+  );
+
   const notes = [
-    `Fichier Figma « ${file.name} » : ${screens.length} frame(s) importée(s).`,
+    `Fichier Figma « ${file.name} » : ${previewFrames.length} frame(s) trouvé(s).`,
+    kind === "proto"
+      ? "Lien prototype détecté. Les transitions définies seront traitées comme observées."
+      : "Les interactions de prototype seront lues si le fichier les expose.",
   ];
-  if (definedTransitions.length > 0) {
-    notes.push(
-      `${definedTransitions.length} transition(s) de prototype lue(s) dans le fichier.`,
-    );
+  if (transitions.length > 0) {
+    notes.push(`${transitions.length} transition(s) de prototype lue(s).`);
   } else {
     notes.push(
       "Aucune interaction de prototype n'a été trouvée. Les parcours seront inférés à partir des écrans.",
     );
   }
 
-  return { screens, definedTransitions, notes };
+  return {
+    mode: "live",
+    fileName: file.name,
+    frames: previewFrames,
+    transitions,
+    notes,
+  };
+}
+
+export async function importSelectedFigmaFrames(
+  rawUrl: string,
+  frameIds: string[],
+): Promise<{
+  screens: ImportedScreen[];
+  transitions: PrototypeLink[];
+  notes: string[];
+}> {
+  const preview = await previewFigmaFile(rawUrl);
+  const selected = preview.frames.filter((frame) => frameIds.includes(frame.id));
+  if (selected.length === 0) {
+    throw new Error("Sélectionnez au moins un frame Figma.");
+  }
+  if (selected.length > MAX_SCREENS) {
+    throw new Error(`Maximum ${MAX_SCREENS} frames par analyse.`);
+  }
+
+  const selectedIds = selected.map((frame) => frame.id);
+  const { fileKey } = parseFigmaUrl(rawUrl);
+  const token = requireToken();
+  const file = await figmaGet<{ document: FigmaNode }>(
+    `/v1/files/${fileKey}`,
+    token,
+  );
+
+  return {
+    screens: selected.map((frame) => ({
+      id: frame.id,
+      name: frame.name,
+      mediaType: "image/png" as const,
+      dataUrl: frame.thumbnailDataUrl,
+    })),
+    transitions: collectPrototypeLinks(file.document, selectedIds),
+    notes: [
+      ...preview.notes,
+      `${selected.length} frame(s) retenu(s) pour l'analyse.`,
+    ],
+  };
 }

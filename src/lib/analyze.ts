@@ -34,7 +34,7 @@ export async function analyzeScreens(
 
   const transitionNote =
     definedTransitions.length > 0
-      ? `Transitions déjà définies dans le fichier source:\n${definedTransitions.join("\n")}`
+      ? `Transitions déjà définies dans le prototype. Marque-les comme observées, ne les réinvente pas:\n${definedTransitions.join("\n")}`
       : "Aucune transition de prototype n'a été fournie. Les liens entre écrans restent des inférences.";
 
   const { output } = await generateText({

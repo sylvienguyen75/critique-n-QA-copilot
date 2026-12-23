@@ -1,8 +1,10 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { analyzeScreens, hasLiveModel } from "@/lib/analyze";
-import { demoAnalysis, SAMPLE_FILES } from "@/lib/demo-analysis";
-import { importFigmaFile } from "@/lib/figma";
+import { demoAnalysis } from "@/lib/demo-analysis";
+import {
+  demoPrototypeAnalysis,
+  loadSampleScreens,
+} from "@/lib/demo-prototype";
+import { importSelectedFigmaFrames } from "@/lib/figma";
 import {
   ALLOWED_MEDIA_TYPES,
   MAX_FILE_BYTES,
@@ -10,25 +12,15 @@ import {
   MAX_TOTAL_BYTES,
   sniffMediaType,
 } from "@/lib/limits";
+import { applyPrototypeEdges, formatPrototypeLinks } from "@/lib/prototype";
 import { clientKey, rateLimit } from "@/lib/rate-limit";
-import type { AnalysisResponse, ImportedScreen } from "@/lib/schema";
+import type {
+  AnalysisResponse,
+  ImportedScreen,
+  PrototypeLink,
+} from "@/lib/schema";
 
 export const maxDuration = 60;
-
-async function loadSampleScreens(): Promise<ImportedScreen[]> {
-  const screens: ImportedScreen[] = [];
-  for (const sample of SAMPLE_FILES) {
-    const filePath = path.join(process.cwd(), "public", "samples", sample.file);
-    const bytes = await readFile(filePath);
-    screens.push({
-      id: sample.id,
-      name: sample.name,
-      mediaType: "image/png",
-      dataUrl: `data:image/png;base64,${bytes.toString("base64")}`,
-    });
-  }
-  return screens;
-}
 
 async function screensFromForm(form: FormData): Promise<ImportedScreen[]> {
   const files = form.getAll("screens").filter((value) => value instanceof File);
@@ -83,15 +75,21 @@ export async function POST(request: Request) {
     const contentType = request.headers.get("content-type") ?? "";
     let screens: ImportedScreen[] = [];
     let source: AnalysisResponse["source"] = "images";
-    let definedTransitions: string[] = [];
+    let transitions: PrototypeLink[] = [];
     const notes: string[] = [];
     let forceDemo = false;
+    let demoPrototype = false;
+    let selectedFrameIds: string[] = [];
 
     if (contentType.includes("application/json")) {
       const body = (await request.json()) as {
         sample?: boolean;
         figmaUrl?: string;
+        demoPrototype?: boolean;
+        frameIds?: string[];
       };
+      selectedFrameIds = body.frameIds ?? [];
+
       if (body.sample) {
         screens = await loadSampleScreens();
         source = "sample";
@@ -99,10 +97,27 @@ export async function POST(request: Request) {
         notes.push(
           "Parcours d'exemple Maison Brume. L'analyse ci-dessous est un jeu de démonstration, pas un appel modèle.",
         );
+      } else if (body.demoPrototype) {
+        demoPrototype = true;
+        forceDemo = true;
+        source = "prototype";
+        const ids =
+          selectedFrameIds.length > 0
+            ? selectedFrameIds
+            : ["s1", "s2", "s3", "s4", "s5"];
+        const demo = demoPrototypeAnalysis(ids);
+        screens = await demo.screens;
+        transitions = demo.transitions;
+        notes.push(
+          "Prototype d'exemple. Les transitions définies sont marquées comme observées.",
+        );
       } else if (body.figmaUrl) {
-        const imported = await importFigmaFile(body.figmaUrl);
+        const imported = await importSelectedFigmaFrames(
+          body.figmaUrl,
+          selectedFrameIds,
+        );
         screens = imported.screens;
-        definedTransitions = imported.definedTransitions;
+        transitions = imported.transitions;
         notes.push(...imported.notes);
         source = "figma";
       } else {
@@ -113,24 +128,28 @@ export async function POST(request: Request) {
     }
 
     const live = hasLiveModel() && !forceDemo;
-    const analysis = live
-      ? await analyzeScreens(screens, definedTransitions)
+    let analysis = live
+      ? await analyzeScreens(screens, formatPrototypeLinks(transitions))
       : source === "sample"
         ? demoAnalysis
-        : null;
+        : demoPrototype
+          ? demoPrototypeAnalysis(
+              screens.map((screen) => screen.id),
+            ).analysis
+          : null;
 
     if (!analysis) {
       return Response.json(
         {
           error:
-            "Aucune clé AI_GATEWAY_API_KEY n'est configurée. Utilisez le parcours d'exemple, ou ajoutez la clé côté serveur.",
+            "Aucune clé AI_GATEWAY_API_KEY n'est configurée. Utilisez le parcours ou le prototype d'exemple, ou ajoutez la clé côté serveur.",
         },
         { status: 503 },
       );
     }
 
-    if (!live && source !== "sample") {
-      notes.push("Analyse de démonstration.");
+    if (transitions.length > 0) {
+      analysis = applyPrototypeEdges(analysis, transitions);
     }
 
     const payload: AnalysisResponse = {
@@ -139,6 +158,7 @@ export async function POST(request: Request) {
       screens,
       analysis,
       notes,
+      transitions,
     };
     return Response.json(payload);
   } catch (error) {

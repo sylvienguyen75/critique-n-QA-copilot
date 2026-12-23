@@ -75,10 +75,35 @@ export type ImportedScreen = {
   dataUrl: string;
 };
 
+export type PrototypeLink = {
+  fromId: string;
+  toId: string | null;
+  fromName: string;
+  toName: string | null;
+  action: string;
+  trigger: string;
+};
+
+export type PreviewFrame = {
+  id: string;
+  name: string;
+  page: string;
+  thumbnailDataUrl: string;
+};
+
+export type FigmaPreview = {
+  mode: "live" | "demo";
+  fileName: string;
+  frames: PreviewFrame[];
+  transitions: PrototypeLink[];
+  notes: string[];
+};
+
 export type AnalysisResponse = {
   mode: "live" | "demo";
-  source: "images" | "figma" | "sample";
+  source: "images" | "figma" | "sample" | "prototype";
   screens: ImportedScreen[];
   analysis: Analysis;
   notes: string[];
+  transitions?: PrototypeLink[];
 };

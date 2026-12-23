@@ -1,7 +1,12 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { AnalysisResponse, ImportedScreen } from "@/lib/schema";
+import { buildMarkdownReport } from "@/lib/export-report";
+import type {
+  AnalysisResponse,
+  FigmaPreview,
+  ImportedScreen,
+} from "@/lib/schema";
 
 type Status = {
   liveAnalysis: boolean;
@@ -23,7 +28,11 @@ export function CritiqueApp() {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AnalysisResponse | null>(null);
   const [tab, setTab] = useState<"screens" | "flows" | "qa">("screens");
+  const [preview, setPreview] = useState<FigmaPreview | null>(null);
+  const [selectedFrames, setSelectedFrames] = useState<string[]>([]);
+  const [demoPrototype, setDemoPrototype] = useState(false);
   const resultRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     fetch("/api/status")
@@ -58,6 +67,11 @@ export function CritiqueApp() {
       }
       setResult(payload as AnalysisResponse);
       setTab("screens");
+      if ((payload as AnalysisResponse).source === "sample") {
+        setPreview(null);
+        setSelectedFrames([]);
+        setDemoPrototype(false);
+      }
       requestAnimationFrame(() => {
         resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       });
@@ -79,7 +93,65 @@ export function CritiqueApp() {
     setFiles(next.slice(0, 12));
   }
 
-  const currentStep = result ? 4 : files.length > 0 || figmaUrl ? 2 : 1;
+  const currentStep = result
+    ? 4
+    : files.length > 0 || preview
+      ? 2
+      : 1;
+
+  async function loadPreview(body: { figmaUrl?: string; demoPrototype?: boolean }) {
+    setBusy(true);
+    setError(null);
+    setResult(null);
+    try {
+      const response = await fetch("/api/figma/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(payload.error || "La prévisualisation a échoué.");
+      }
+      const next = payload as FigmaPreview;
+      setPreview(next);
+      setSelectedFrames(next.frames.slice(0, 12).map((frame) => frame.id));
+      setDemoPrototype(Boolean(body.demoPrototype));
+      requestAnimationFrame(() => {
+        previewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    } catch (caught) {
+      setPreview(null);
+      setError(
+        caught instanceof Error ? caught.message : "La prévisualisation a échoué.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggleFrame(id: string) {
+    setSelectedFrames((current) =>
+      current.includes(id)
+        ? current.filter((frameId) => frameId !== id)
+        : current.length >= 12
+          ? current
+          : [...current, id],
+    );
+  }
+
+  function downloadReport() {
+    if (!result) return;
+    const blob = new Blob([buildMarkdownReport(result)], {
+      type: "text/markdown;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "critique-qa.md";
+    link.click();
+    URL.revokeObjectURL(url);
+  }
 
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-6xl flex-col px-5 py-8 md:px-8">
@@ -92,9 +164,9 @@ export function CritiqueApp() {
             Parcours
           </h1>
           <p className="mt-4 max-w-xl text-base leading-7 text-muted">
-            Déposez des captures. L&apos;outil lit ce qui est visible, propose
-            les parcours probables, puis sépare les constats des hypothèses à
-            vérifier avant le développement.
+            Déposez des captures ou un lien Figma. L&apos;outil lit ce qui est
+            visible, distingue les transitions de prototype des inférences, puis
+            sépare les constats des hypothèses à vérifier.
           </p>
         </div>
         <div className="rounded-2xl border border-line bg-paper-2 px-4 py-3 text-sm text-muted">
@@ -212,10 +284,10 @@ export function CritiqueApp() {
           </div>
 
           <div className="mt-8 border-t border-line pt-5">
-            <h3 className="text-sm font-semibold">Lien Figma, optionnel</h3>
+            <h3 className="text-sm font-semibold">Lien Figma ou prototype</h3>
             <p className="mt-1 text-sm leading-6 text-muted">
-              Priorité 2. Le fichier doit être accessible avec le token serveur.
-              Les prototypes sont lus s&apos;ils exposent des interactions.
+              V2. Prévisualisez les frames, choisissez ceux à analyser, puis
+              lisez les transitions réellement définies.
             </p>
             <div className="mt-3 flex flex-col gap-2 sm:flex-row">
               <input
@@ -227,19 +299,78 @@ export function CritiqueApp() {
               <button
                 className="rounded-full border border-ink px-4 py-2 text-sm font-semibold disabled:opacity-50"
                 disabled={busy || !figmaUrl}
-                onClick={() =>
-                  run(() =>
-                    fetch("/api/analyze", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ figmaUrl }),
-                    }),
-                  )
-                }
+                onClick={() => loadPreview({ figmaUrl })}
               >
-                Importer Figma
+                Prévisualiser Figma
               </button>
             </div>
+            <button
+              className="mt-3 rounded-full border border-ink px-4 py-2 text-sm font-semibold disabled:opacity-50"
+              disabled={busy}
+              onClick={() => loadPreview({ demoPrototype: true })}
+            >
+              Essayer le prototype d&apos;exemple
+            </button>
+
+            {preview && (
+              <div
+                ref={previewRef}
+                className="mt-4 rounded-3xl border border-line bg-paper p-4"
+              >
+                <p className="text-sm font-semibold">{preview.fileName}</p>
+                <p className="mt-1 text-sm text-muted">
+                  {selectedFrames.length} frame(s) sélectionné(s) ·{" "}
+                  {preview.transitions.length} transition(s)
+                </p>
+                <ul className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {preview.frames.map((frame) => {
+                    const checked = selectedFrames.includes(frame.id);
+                    return (
+                      <li key={frame.id}>
+                        <label className="block cursor-pointer overflow-hidden rounded-xl border border-line">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={frame.thumbnailDataUrl}
+                            alt={frame.name}
+                            className="h-28 w-full object-cover object-top"
+                          />
+                          <span className="flex items-center gap-2 px-2 py-2 text-xs">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleFrame(frame.id)}
+                            />
+                            <span>
+                              {frame.name}
+                              <span className="block text-muted">{frame.page}</span>
+                            </span>
+                          </span>
+                        </label>
+                      </li>
+                    );
+                  })}
+                </ul>
+                <button
+                  className="mt-4 rounded-full bg-accent px-4 py-2 text-sm font-semibold text-accent-ink disabled:opacity-50"
+                  disabled={busy || selectedFrames.length === 0}
+                  onClick={() =>
+                    run(() =>
+                      fetch("/api/analyze", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(
+                          demoPrototype
+                            ? { demoPrototype: true, frameIds: selectedFrames }
+                            : { figmaUrl, frameIds: selectedFrames },
+                        ),
+                      }),
+                    )
+                  }
+                >
+                  Analyser les frames choisis
+                </button>
+              </div>
+            )}
           </div>
 
           {busy && (
@@ -256,13 +387,42 @@ export function CritiqueApp() {
           ref={resultRef}
           className="rounded-[28px] border border-line bg-paper-2 p-5"
         >
-          {!result ? (
+          {preview && !result ? (
+            <PreviewSummary preview={preview} selectedCount={selectedFrames.length} />
+          ) : !result ? (
             <EmptyResult error={error} />
           ) : (
-            <Results result={result} tab={tab} onTab={setTab} />
+            <Results
+              result={result}
+              tab={tab}
+              onTab={setTab}
+              onExport={downloadReport}
+            />
           )}
         </div>
       </section>
+    </div>
+  );
+}
+
+function PreviewSummary({
+  preview,
+  selectedCount,
+}: {
+  preview: FigmaPreview;
+  selectedCount: number;
+}) {
+  return (
+    <div className="flex h-full min-h-80 flex-col justify-center">
+      <p className="text-xs font-semibold tracking-[0.2em] text-accent uppercase">
+        Frames prêts
+      </p>
+      <h2 className="mt-3 font-serif text-3xl">{preview.fileName}</h2>
+      <p className="mt-4 text-sm leading-6 text-muted">
+        {selectedCount} frame(s) sélectionné(s), {preview.transitions.length}{" "}
+        transition(s) de prototype. Choisissez les écrans à gauche, puis lancez
+        l&apos;analyse.
+      </p>
     </div>
   );
 }
@@ -296,10 +456,12 @@ function Results({
   result,
   tab,
   onTab,
+  onExport,
 }: {
   result: AnalysisResponse;
   tab: "screens" | "flows" | "qa";
   onTab: (tab: "screens" | "flows" | "qa") => void;
+  onExport: () => void;
 }) {
   const screensById = Object.fromEntries(
     result.screens.map((screen) => [screen.id, screen]),
@@ -314,6 +476,13 @@ function Results({
           </p>
           <h2 className="mt-1 font-serif text-2xl">Résultat</h2>
         </div>
+        <div className="flex flex-wrap items-center gap-2">
+        <button
+          className="rounded-full border border-ink px-3 py-1 text-sm font-semibold"
+          onClick={onExport}
+        >
+          Exporter le rapport
+        </button>
         <div className="flex rounded-full border border-line p-1 text-sm" role="tablist">
           {(
             [
@@ -334,6 +503,7 @@ function Results({
               {label}
             </button>
           ))}
+        </div>
         </div>
       </div>
 
@@ -433,7 +603,7 @@ function FlowPanel({ result }: { result: AnalysisResponse }) {
         <h3 className="font-serif text-xl">Actions et destinations</h3>
         <ul className="mt-3 space-y-3">
           {result.analysis.edges.map((edge) => (
-            <li key={`${edge.from}-${edge.action}`} className="rounded-2xl border border-line p-3">
+            <li key={`${edge.from}-${edge.action}-${edge.to ?? "none"}`} className="rounded-2xl border border-line p-3">
               <p className="text-sm font-semibold">
                 {edge.action}
                 <span className="ml-2 font-normal text-muted">
